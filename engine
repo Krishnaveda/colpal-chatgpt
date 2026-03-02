@@ -1,0 +1,217 @@
+<script>
+/* =========================================================
+   COLPAL V2 – ENGINE CORE
+   Strict Realism Matching Engine
+========================================================= */
+
+/* ---------------------------
+   CONFIG
+---------------------------- */
+const CONFIG = {
+  MAX_EXTRACTED_COLORS: 5,
+  SAMPLE_SIZE: 12000,
+  DIRECT_STRONG_THRESHOLD: 6,
+  DIRECT_ACCEPTABLE_THRESHOLD: 10,
+  MIX_ACCEPTABLE_THRESHOLD: 8,
+  NEAREST_FILTER_COUNT: 12,
+  MIX_WEIGHT_STEPS: 11
+};
+
+/* ---------------------------
+   RGB → LAB CONVERSION
+---------------------------- */
+
+function rgbToXyz(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+
+  r = r > 0.04045 ? Math.pow((r + 0.055) / 1.055, 2.4) : r / 12.92;
+  g = g > 0.04045 ? Math.pow((g + 0.055) / 1.055, 2.4) : g / 12.92;
+  b = b > 0.04045 ? Math.pow((b + 0.055) / 1.055, 2.4) : b / 12.92;
+
+  const x = r * 0.4124 + g * 0.3576 + b * 0.1805;
+  const y = r * 0.2126 + g * 0.7152 + b * 0.0722;
+  const z = r * 0.0193 + g * 0.1192 + b * 0.9505;
+
+  return [x, y, z];
+}
+
+function xyzToLab(x, y, z) {
+  const refX = 0.95047;
+  const refY = 1.00000;
+  const refZ = 1.08883;
+
+  x /= refX;
+  y /= refY;
+  z /= refZ;
+
+  const transform = v =>
+    v > 0.008856 ? Math.pow(v, 1/3) : (7.787 * v) + (16/116);
+
+  const fx = transform(x);
+  const fy = transform(y);
+  const fz = transform(z);
+
+  const L = (116 * fy) - 16;
+  const a = 500 * (fx - fy);
+  const bVal = 200 * (fy - fz);
+
+  return [L, a, bVal];
+}
+
+function rgbToLab(r, g, b) {
+  const [x, y, z] = rgbToXyz(r, g, b);
+  return xyzToLab(x, y, z);
+}
+
+/* ---------------------------
+   DELTA-E (CIE76)
+---------------------------- */
+
+function deltaE(lab1, lab2) {
+  return Math.sqrt(
+    Math.pow(lab1[0] - lab2[0], 2) +
+    Math.pow(lab1[1] - lab2[1], 2) +
+    Math.pow(lab1[2] - lab2[2], 2)
+  );
+}
+
+/* ---------------------------
+   K-MEANS COLOR EXTRACTION
+---------------------------- */
+
+function extractDominantColors(imageData, k = CONFIG.MAX_EXTRACTED_COLORS) {
+  const pixels = [];
+  const data = imageData.data;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i+1];
+    const b = data[i+2];
+
+    if (data[i+3] < 200) continue;
+    pixels.push([r, g, b]);
+  }
+
+  const sampled = pixels
+    .sort(() => 0.5 - Math.random())
+    .slice(0, CONFIG.SAMPLE_SIZE);
+
+  let centroids = sampled.slice(0, k);
+
+  for (let iter = 0; iter < 6; iter++) {
+    const clusters = Array.from({length: k}, () => []);
+
+    sampled.forEach(pixel => {
+      let minDist = Infinity;
+      let index = 0;
+
+      centroids.forEach((centroid, i) => {
+        const dist = Math.hypot(
+          pixel[0] - centroid[0],
+          pixel[1] - centroid[1],
+          pixel[2] - centroid[2]
+        );
+        if (dist < minDist) {
+          minDist = dist;
+          index = i;
+        }
+      });
+
+      clusters[index].push(pixel);
+    });
+
+    centroids = clusters.map(cluster => {
+      if (!cluster.length) return [0,0,0];
+      const avg = cluster.reduce((acc, p) => {
+        acc[0] += p[0];
+        acc[1] += p[1];
+        acc[2] += p[2];
+        return acc;
+      }, [0,0,0]);
+
+      return [
+        avg[0] / cluster.length,
+        avg[1] / cluster.length,
+        avg[2] / cluster.length
+      ];
+    });
+  }
+
+  return centroids.map(c => ({
+    rgb: c.map(Math.round),
+    lab: rgbToLab(...c)
+  }));
+}
+
+/* ---------------------------
+   DIRECT MATCH
+---------------------------- */
+
+function findDirectMatch(targetLab, palette) {
+  let best = null;
+
+  palette.forEach(paint => {
+    const d = deltaE(targetLab, paint.lab);
+    if (!best || d < best.delta) {
+      best = { paint, delta: d };
+    }
+  });
+
+  if (best.delta <= CONFIG.DIRECT_STRONG_THRESHOLD)
+    best.level = "strong";
+  else if (best.delta <= CONFIG.DIRECT_ACCEPTABLE_THRESHOLD)
+    best.level = "acceptable";
+  else
+    best.level = "none";
+
+  return best;
+}
+
+/* ---------------------------
+   MIX ENGINE
+---------------------------- */
+
+function mixColors(rgb1, rgb2, weight) {
+  return [
+    rgb1[0] * weight + rgb2[0] * (1 - weight),
+    rgb1[1] * weight + rgb2[1] * (1 - weight),
+    rgb1[2] * weight + rgb2[2] * (1 - weight)
+  ];
+}
+
+function findBestMix(targetLab, nearestPaints) {
+  let best = null;
+
+  for (let i = 0; i < nearestPaints.length; i++) {
+    for (let j = i+1; j < nearestPaints.length; j++) {
+
+      for (let w = 0; w <= 1; w += 1/(CONFIG.MIX_WEIGHT_STEPS-1)) {
+
+        const mixedRgb = mixColors(
+          nearestPaints[i].rgb,
+          nearestPaints[j].rgb,
+          w
+        );
+
+        const lab = rgbToLab(...mixedRgb);
+        const d = deltaE(targetLab, lab);
+
+        if (!best || d < best.delta) {
+          best = {
+            paintA: nearestPaints[i],
+            paintB: nearestPaints[j],
+            weightA: w,
+            weightB: 1 - w,
+            delta: d
+          };
+        }
+      }
+    }
+  }
+
+  if (best && best.delta <= CONFIG.MIX_ACCEPTABLE_THRESHOLD)
+    return best;
+
+  return null;
+}
+</script>
